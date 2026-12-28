@@ -1,0 +1,6 @@
+{
+  "name": "Main DC Daily Inspection Log",
+  "description": "3-shift Data Center daily inspection checklist, readings, Level 1 troubleshooting, and escalation log with admin-managed employee access.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
