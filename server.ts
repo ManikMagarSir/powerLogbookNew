@@ -30,21 +30,62 @@ interface SessionRecord {
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const MAX_SESSIONS = 5000;
 const sessions = new Map<string, SessionRecord>();
 
-// Simple in-memory rate limiter for login attempts
+// Bounded in-memory rate limiter for auth endpoints
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 20;
+const MAX_LOGIN_PER_ACCOUNT = 10;
+const MAX_SETUP_ATTEMPTS = 10;
+const MAX_RATE_LIMIT_ENTRIES = 10000;
 
-function checkRateLimit(key: string): boolean {
+// Startup dummy scrypt material to keep unknown-username login latency uniform
+const DUMMY_SALT = crypto.randomBytes(16).toString('hex');
+const DUMMY_HASH = hashPassword(crypto.randomBytes(24).toString('hex'), DUMMY_SALT).hash;
+
+function pruneExpiredSessions(now: number = Date.now()): void {
+  for (const [token, record] of sessions.entries()) {
+    if (now > record.expiresAt) {
+      sessions.delete(token);
+    }
+  }
+  while (sessions.size >= MAX_SESSIONS) {
+    const oldestKey = sessions.keys().next().value;
+    if (!oldestKey) break;
+    sessions.delete(oldestKey);
+  }
+}
+
+function pruneExpiredRateLimits(now: number = Date.now()): void {
+  for (const [key, entry] of loginAttempts.entries()) {
+    if (now > entry.resetAt) {
+      loginAttempts.delete(key);
+    }
+  }
+  while (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (!oldestKey) break;
+    loginAttempts.delete(oldestKey);
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function checkRateLimit(key: string, maxAttempts: number = MAX_LOGIN_ATTEMPTS): boolean {
   const now = Date.now();
+  if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+    pruneExpiredRateLimits(now);
+  }
   const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetAt) {
     loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
     return true;
   }
-  if (entry.count >= MAX_LOGIN_ATTEMPTS) {
+  if (entry.count >= maxAttempts) {
     return false;
   }
   entry.count += 1;
@@ -62,8 +103,11 @@ function getEnvAdminConfig(): { username: string; password: string; configured: 
 }
 
 function issueSession(user: AuthUser): string {
-  const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
+  if (sessions.size >= MAX_SESSIONS) {
+    pruneExpiredSessions(now);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
   sessions.set(token, {
     user,
     createdAt: now,
@@ -152,9 +196,13 @@ async function startServer() {
   app.use(express.json({ limit: '1mb' }));
 
   // Minimal security headers without breaking AI Studio iframe embedding
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     next();
   });
 
@@ -172,6 +220,12 @@ async function startServer() {
   });
 
   app.post('/api/auth/setup-admin', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`setup:${clientIp}`, MAX_SETUP_ATTEMPTS)) {
+      res.status(429).json({ error: 'Too many setup attempts. Please wait and try again.' });
+      return;
+    }
+
     const envAdmin = getEnvAdminConfig();
     if (envAdmin.configured) {
       res.status(403).json({ error: 'Administrator credentials are already configured via environment variables.' });
@@ -183,8 +237,9 @@ async function startServer() {
       return;
     }
 
-    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : envAdmin.username;
-    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const body = isPlainObject(req.body) ? req.body : {};
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : envAdmin.username;
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
 
     const usernameError = validateUsername(rawUsername);
     if (usernameError) {
@@ -219,13 +274,17 @@ async function startServer() {
 
   app.post('/api/auth/login', (req, res) => {
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`login:${clientIp}`)) {
+    const body = isPlainObject(req.body) ? req.body : {};
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (
+      !checkRateLimit(`login:${clientIp}`, MAX_LOGIN_ATTEMPTS) ||
+      (username && !checkRateLimit(`login:${clientIp}:${username.toLowerCase()}`, MAX_LOGIN_PER_ACCOUNT))
+    ) {
       res.status(429).json({ error: 'Too many sign-in attempts. Please wait and try again.' });
       return;
     }
-
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!username || !password) {
       res.status(400).json({ error: 'Username and password are required.' });
@@ -268,13 +327,17 @@ async function startServer() {
       }
     }
 
-    // 3. Check employees created by admin
+    // 3. Check employees created by admin (uniform scrypt cost when username is unknown)
     const employee = db.employees.find((emp) => emp.username.toLowerCase() === username.toLowerCase());
-    if (employee && verifyPasswordScrypt(password, employee.passwordHash, employee.salt)) {
-      const user = toAuthUserFromEmployee(employee);
-      const token = issueSession(user);
-      res.json({ token, user });
-      return;
+    if (employee) {
+      if (verifyPasswordScrypt(password, employee.passwordHash, employee.salt)) {
+        const user = toAuthUserFromEmployee(employee);
+        const token = issueSession(user);
+        res.json({ token, user });
+        return;
+      }
+    } else {
+      verifyPasswordScrypt(password, DUMMY_HASH, DUMMY_SALT);
     }
 
     res.status(401).json({ error: 'Invalid username or password.' });
@@ -302,9 +365,10 @@ async function startServer() {
   });
 
   app.post('/api/employees', requireAdmin, (req: AuthedRequest, res) => {
-    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const rawFullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
-    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const body = isPlainObject(req.body) ? req.body : {};
+    const rawUsername = typeof body.username === 'string' ? body.username.trim() : '';
+    const rawFullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
 
     const usernameError = validateUsername(rawUsername);
     if (usernameError) {
@@ -399,18 +463,33 @@ async function startServer() {
     }
     const key = `${date}_${shift.toLowerCase()}`;
     const db = loadDatabase();
-    const log = db.logs[key] ?? null;
+    const log = Object.prototype.hasOwnProperty.call(db.logs, key) ? db.logs[key] : null;
     res.json({ log });
   });
 
   app.put('/api/logs/:date/:shift', requireEmployee, (req: AuthedRequest, res) => {
     const date = String(req.params.date || '');
     const shift = String(req.params.shift || '');
+    if (!isValidDateString(date) || !isValidShift(shift)) {
+      res.status(400).json({ error: 'Invalid date or shift parameter.' });
+      return;
+    }
     const key = `${date}_${shift.toLowerCase()}`;
     const db = loadDatabase();
-    const existing = db.logs[key];
+    const existing = Object.prototype.hasOwnProperty.call(db.logs, key) ? db.logs[key] : undefined;
 
-    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    if (
+      existing?.status === 'submitted' &&
+      existing.staffUsername &&
+      existing.staffUsername !== req.authUser!.username
+    ) {
+      res.status(409).json({
+        error: 'This shift log has already been submitted by another staff member and cannot be modified.',
+      });
+      return;
+    }
+
+    const body = isPlainObject(req.body) ? req.body : {};
     const { log, error } = sanitizeIncomingLog(date, shift, body, req.authUser!, existing);
     if (error || !log) {
       res.status(400).json({ error: error || 'Invalid log payload.' });
@@ -427,6 +506,25 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // Safe API error handler (prevents leaking stack traces or internal paths)
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const maybeErr = err as { type?: string; status?: number };
+    if (maybeErr?.type === 'entity.parse.failed' || maybeErr?.status === 400) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    if (maybeErr?.type === 'entity.too.large' || maybeErr?.status === 413) {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    console.error('API request failed:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Internal server error.' });
+  });
+
   // Vite middleware in dev, static dist/ in production
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
@@ -437,7 +535,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'ignore' }));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {

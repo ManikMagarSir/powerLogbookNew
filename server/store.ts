@@ -81,23 +81,27 @@ function emptyDb(): DatabaseSchema {
 }
 
 export function loadDatabase(): DatabaseSchema {
-  try {
-    const safePath = ensureConfinement(STORE_PATH, DATA_DIR);
-    if (!fs.existsSync(safePath)) {
-      return emptyDb();
-    }
-    const raw = fs.readFileSync(safePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
-    return {
-      version: 1,
-      adminClaim: parsed.adminClaim ?? null,
-      employees: Array.isArray(parsed.employees) ? parsed.employees : [],
-      logs: parsed.logs && typeof parsed.logs === 'object' ? parsed.logs : {},
-    };
-  } catch (err) {
-    console.error('Failed to read database store:', err);
+  const safePath = ensureConfinement(STORE_PATH, DATA_DIR);
+  if (!fs.existsSync(safePath)) {
     return emptyDb();
   }
+  const raw = fs.readFileSync(safePath, 'utf8');
+  const parsed = JSON.parse(raw) as Partial<DatabaseSchema>;
+  const safeLogs: Record<string, InspectionLog> = {};
+  if (parsed.logs && typeof parsed.logs === 'object' && !Array.isArray(parsed.logs)) {
+    for (const [key, value] of Object.entries(parsed.logs)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        safeLogs[key] = value as InspectionLog;
+      }
+    }
+  }
+  return {
+    version: 1,
+    adminClaim: parsed.adminClaim ?? null,
+    employees: Array.isArray(parsed.employees) ? parsed.employees : [],
+    logs: safeLogs,
+  };
 }
 
 export function saveDatabase(db: DatabaseSchema): void {
@@ -106,11 +110,16 @@ export function saveDatabase(db: DatabaseSchema): void {
   }
   const safePath = ensureConfinement(STORE_PATH, DATA_DIR);
   const tmpPath = ensureConfinement(
-    path.join(DATA_DIR, `store.${process.pid}.${Date.now()}.tmp`),
+    path.join(DATA_DIR, `store.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`),
     DATA_DIR
   );
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, safePath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, safePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 export function toEmployeeSummary(emp: StoredEmployee): EmployeeSummary {
@@ -162,10 +171,14 @@ export function sanitizeIncomingLog(
     return { error: 'Invalid shift. Must be Morning, Afternoon, or Night.' };
   }
 
-  const rawItems = (body.items && typeof body.items === 'object' ? body.items : {}) as Record<string, unknown>;
+  const rawItems = (body.items && typeof body.items === 'object' && !Array.isArray(body.items)
+    ? body.items
+    : {}) as Record<string, unknown>;
   const items: Record<string, ChecklistEntry> = {};
   for (const item of ALL_CHECKLIST_ITEMS) {
-    const raw = rawItems[item.id] as Record<string, unknown> | undefined;
+    const raw = Object.prototype.hasOwnProperty.call(rawItems, item.id)
+      ? (rawItems[item.id] as Record<string, unknown> | undefined)
+      : undefined;
     items[item.id] = {
       reading: cleanString(raw?.reading, 200),
       status: cleanCheckStatus(raw?.status),
@@ -174,11 +187,16 @@ export function sanitizeIncomingLog(
   }
 
   const rawReadings = (
-    body.dailyReadings && typeof body.dailyReadings === 'object' ? body.dailyReadings : {}
+    body.dailyReadings && typeof body.dailyReadings === 'object' && !Array.isArray(body.dailyReadings)
+      ? body.dailyReadings
+      : {}
   ) as Record<string, unknown>;
   const dailyReadings: Record<string, string> = {};
   for (const field of DAILY_READINGS_FIELDS) {
-    dailyReadings[field.id] = cleanString(rawReadings[field.id], 200);
+    const val = Object.prototype.hasOwnProperty.call(rawReadings, field.id)
+      ? rawReadings[field.id]
+      : undefined;
+    dailyReadings[field.id] = cleanString(val, 200);
   }
 
   const rawRot = (body.rotation && typeof body.rotation === 'object' ? body.rotation : {}) as Record<string, unknown>;
@@ -212,12 +230,12 @@ export function sanitizeIncomingLog(
     acFilterWaterActions: cleanString(rawCa.acFilterWaterActions, 2500),
     inspectedBy: cleanString(rawCa.inspectedBy, 120) || actor.fullName,
     signature: cleanString(rawCa.signature, 120),
-    verifiedBy: existing?.verifiedBy || cleanString(rawCa.verifiedBy, 120),
+    verifiedBy: existing?.verifiedBy ?? '',
   };
 
   const rawEscalations = Array.isArray(body.escalations) ? body.escalations.slice(0, 50) : [];
   const escalations: EscalationRecord[] = rawEscalations
-    .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'))
+    .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object' && !Array.isArray(row)))
     .map((row, idx) => ({
       id: cleanString(row.id, 64) || `esc_${Date.now()}_${idx}`,
       dateTimeStaff: cleanString(row.dateTimeStaff, 160),
@@ -232,7 +250,9 @@ export function sanitizeIncomingLog(
       staffSignatureSupervisor: cleanString(row.staffSignatureSupervisor, 200),
     }));
 
-  const status = body.status === 'submitted' ? 'submitted' : 'draft';
+  // Once a shift log is submitted, prevent reverting it back to draft
+  const status =
+    existing?.status === 'submitted' || body.status === 'submitted' ? 'submitted' : 'draft';
   const nowIso = new Date().toISOString();
   const id = `${date}_${shift.toLowerCase()}`;
 

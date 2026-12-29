@@ -192,6 +192,7 @@ export function validateUsername(username: string): string | null {
 }
 
 export function validatePassword(password: string): string | null {
+  if (password.trim().length === 0) return 'Password cannot be blank or spaces only.';
   if (password.length < 6) return 'Password must be at least 6 characters.';
   if (password.length > 128) return 'Password must be 128 characters or fewer.';
   return null;
@@ -209,8 +210,8 @@ export function isValidShift(value: string): value is ShiftType {
 
 export function csvEscape(value: string | number | null | undefined): string {
   const str = String(value ?? '');
-  // Guard against spreadsheet formula injection
-  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  // Guard against spreadsheet formula injection (including whitespace-padded formulas)
+  const neutralized = /^[=+\-@\t\r]/.test(str) || /^\s+[=+\-@]/.test(str) ? `'${str}` : str;
   return `"${neutralized.replace(/"/g, '""')}"`;
 }
 

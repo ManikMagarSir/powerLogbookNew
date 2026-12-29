@@ -67,6 +67,7 @@ test('validateUsername and validatePassword enforce safe rules', () => {
   assert.ok(validateUsername('bad user!'));
   assert.equal(validatePassword('secret123'), null);
   assert.ok(validatePassword('12345'));
+  assert.ok(validatePassword('      '));
 });
 
 test('isValidDateString and isValidShift reject invalid inputs', () => {
@@ -81,6 +82,7 @@ test('isValidDateString and isValidShift reject invalid inputs', () => {
 
 test('csvEscape prevents formula injection and buildLogCsv includes header and items', () => {
   assert.equal(csvEscape('=SUM(A1:A2)'), `"'=SUM(A1:A2)"`);
+  assert.equal(csvEscape('  =SUM(A1:A2)'), `"'  =SUM(A1:A2)"`);
   assert.equal(csvEscape('Normal "quote"'), `"Normal ""quote"""`);
 
   const log = createEmptyLog({
