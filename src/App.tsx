@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
-import { LogOut } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { LogOut, Server } from 'lucide-react';
 import type { AuthBootstrapStatus, AuthUser, InspectionLog, ShiftType } from './types';
 import { detectShiftFromHour, getTodayDateString } from './utils/logHelpers';
-import { fetchBootstrapStatus, logout } from './utils/api';
+import { fetchBootstrapStatus, logout, setSessionToken } from './utils/api';
+import { getActiveServerBaseUrl } from './utils/serverConfig';
 import { LoginScreen } from './components/LoginScreen';
 import { AppSidebar, type AppView } from './components/AppSidebar';
 import { DailyLogView } from './components/DailyLogView';
@@ -11,6 +12,7 @@ import { TroubleshootingView } from './components/TroubleshootingView';
 import { EmployeesView } from './components/EmployeesView';
 import { PrintableLogView } from './components/PrintableLogView';
 import { ScrollProgressRail } from './components/motion/ScrollProgressRail';
+import { ServerSettingsModal } from './components/ServerSettingsModal';
 
 export default function App() {
   const [bootstrapStatus, setBootstrapStatus] = useState<AuthBootstrapStatus | null>(null);
@@ -25,34 +27,46 @@ export default function App() {
   );
 
   const [printLog, setPrintLog] = useState<InspectionLog | null>(null);
+  const [serverModalOpen, setServerModalOpen] = useState(false);
+  const [activeServerUrl, setActiveServerUrl] = useState<string>(() => getActiveServerBaseUrl());
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [activeView, printLog]);
 
-  useEffect(() => {
-    let active = true;
-    fetchBootstrapStatus()
-      .then((status) => {
-        if (active) setBootstrapStatus(status);
-      })
-      .catch(() => {
-        if (active) {
-          setBootstrapStatus({
-            adminConfiguredByEnv: false,
-            adminClaimed: false,
-            needsSetup: false,
-            defaultAdminUsername: 'admin',
-          });
-        }
-      })
-      .finally(() => {
-        if (active) setBootstrapLoading(false);
+  const loadBootstrap = useCallback(async () => {
+    setBootstrapLoading(true);
+    try {
+      const status = await fetchBootstrapStatus();
+      setBootstrapStatus(status);
+    } catch {
+      setBootstrapStatus({
+        adminConfiguredByEnv: false,
+        adminClaimed: false,
+        needsSetup: false,
+        defaultAdminUsername: 'admin',
       });
-    return () => {
-      active = false;
-    };
+    } finally {
+      setBootstrapLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadBootstrap();
+  }, [loadBootstrap, activeServerUrl]);
+
+  function handleServerSaved(newBaseUrl: string) {
+    if (newBaseUrl !== activeServerUrl) {
+      // Clear active session so credentials never carry across different backend hosts
+      setSessionToken(null);
+      setUser(null);
+      setPrintLog(null);
+      setActiveView('log');
+      setActiveServerUrl(newBaseUrl);
+    } else {
+      void loadBootstrap();
+    }
+  }
 
   async function handleLogout() {
     await logout();
@@ -79,11 +93,20 @@ export default function App() {
 
   if (!user) {
     return (
-      <LoginScreen
-        bootstrapStatus={bootstrapStatus}
-        bootstrapLoading={bootstrapLoading}
-        onAuthenticated={handleAuthenticated}
-      />
+      <>
+        <LoginScreen
+          bootstrapStatus={bootstrapStatus}
+          bootstrapLoading={bootstrapLoading}
+          onAuthenticated={handleAuthenticated}
+          activeServerUrl={activeServerUrl}
+          onOpenServerSettings={() => setServerModalOpen(true)}
+        />
+        <ServerSettingsModal
+          open={serverModalOpen}
+          onClose={() => setServerModalOpen(false)}
+          onSaved={handleServerSaved}
+        />
+      </>
     );
   }
 
@@ -105,6 +128,7 @@ export default function App() {
         }}
         user={user}
         onLogout={() => void handleLogout()}
+        onOpenServerSettings={() => setServerModalOpen(true)}
       />
 
       {/* Mobile Top Header */}
@@ -115,10 +139,18 @@ export default function App() {
           className="h-7 w-auto object-contain shrink-0"
         />
 
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs font-medium text-neutral-600 truncate max-w-[110px]">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-xs font-medium text-neutral-600 truncate max-w-[92px]">
             {user.username}
           </span>
+          <button
+            type="button"
+            onClick={() => setServerModalOpen(true)}
+            aria-label="Server settings"
+            className="inline-flex items-center justify-center h-9 w-9 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-700 shrink-0 cursor-pointer"
+          >
+            <Server className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
           <button
             type="button"
             onClick={() => void handleLogout()}
@@ -164,6 +196,12 @@ export default function App() {
           )}
         </div>
       </main>
+
+      <ServerSettingsModal
+        open={serverModalOpen}
+        onClose={() => setServerModalOpen(false)}
+        onSaved={handleServerSaved}
+      />
     </div>
   );
 }

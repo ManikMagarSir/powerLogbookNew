@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#ffffff"/>
+  <!-- Outer orbital swirl inspired by Times Global brand mark -->
+  <path d="M31 7C18.5 7 9.5 16.5 9.5 29.5c0 9.6 4.8 17.8 13.3 21.8-4.9-4.7-7.4-11.2-7.4-19.3 0-11.4 6.2-19.2 15.6-20.3 3.7-.4 7 .6 10 2.6C38.6 9.5 35.1 7 31 7z" fill="#a6080b"/>
+  <path d="M33 57c12.5 0 21.5-9.5 21.5-22.5 0-9.6-4.8-17.8-13.3-21.8 4.9 4.7 7.4 11.2 7.4 19.3 0 11.4-6.2 19.2-15.6 20.3-3.7.4-7-.6-10-2.6 2.4 4.8 5.9 7.3 10 7.3z" fill="#0f0f10"/>
+  <!-- Crimson core dot -->
+  <circle cx="32" cy="32" r="7" fill="#a6080b"/>
+</svg>

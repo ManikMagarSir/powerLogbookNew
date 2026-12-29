@@ -20,8 +20,10 @@ export interface EmployeeSummary {
   id: string;
   username: string;
   fullName: string;
+  disabled?: boolean;
   createdAt: string;
   createdBy: string;
+  updatedAt?: string;
 }
 
 export interface ChecklistItemDef {
@@ -67,6 +69,7 @@ export interface CorrectiveActions {
   acFilterWaterActions: string;
   inspectedBy: string;
   signature: string;
+  signatureData?: string;
   verifiedBy: string;
 }
 
@@ -102,8 +105,28 @@ export interface InspectionLog {
   escalations: EscalationRecord[];
   verifiedBy: string;
   verifiedAt: string;
+  verifierSignatureData?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PhotoAttachment {
+  id: string;
+  logId: string;
+  targetType: 'item' | 'escalation';
+  targetId: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  dataUrl: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface PreviousShiftBaseline {
+  sourceDate: string;
+  sourceShift: ShiftType;
+  dailyReadings: Record<string, string>;
+  rotation: GeneratorRotation;
+  serviceRecords: GeneratorServiceRow[];
 }
 
 export interface LogSummary {

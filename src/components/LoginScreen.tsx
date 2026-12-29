@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { ShieldAlert, Lock, User, Eye, EyeOff } from 'lucide-react';
+import { ShieldAlert, Lock, User, Eye, EyeOff, Server } from 'lucide-react';
 import type { AuthBootstrapStatus, AuthUser } from '../types';
 import { DOCUMENT_META, SHIFT_OPTIONS } from '../data/checklistTemplate';
 import { login, setupAdmin, ApiError } from '../utils/api';
@@ -9,12 +9,16 @@ interface LoginScreenProps {
   bootstrapStatus: AuthBootstrapStatus | null;
   bootstrapLoading: boolean;
   onAuthenticated: (user: AuthUser, updatedNeedsSetup?: boolean) => void;
+  activeServerUrl?: string;
+  onOpenServerSettings?: () => void;
 }
 
 export function LoginScreen({
   bootstrapStatus,
   bootstrapLoading,
   onAuthenticated,
+  activeServerUrl = '',
+  onOpenServerSettings,
 }: LoginScreenProps) {
   const needsSetup = Boolean(bootstrapStatus?.needsSetup);
 
@@ -145,18 +149,36 @@ export function LoginScreen({
       <main className="flex-1 flex flex-col items-center justify-start lg:justify-center px-5 py-7 sm:p-10 lg:p-12">
         <div className="w-full max-w-md space-y-6">
           <div className="space-y-1.5">
-            <h2 className="text-xl sm:text-2xl font-semibold text-neutral-900 tracking-tight">
-              {bootstrapLoading
-                ? 'Checking server status'
-                : needsSetup
-                  ? 'Set up administrator account'
-                  : 'Sign in'}
-            </h2>
+            <div className="flex items-start justify-between gap-3">
+              <h2 className="text-xl sm:text-2xl font-semibold text-neutral-900 tracking-tight">
+                {bootstrapLoading
+                  ? 'Checking server status'
+                  : needsSetup
+                    ? 'Set up administrator account'
+                    : 'Sign in'}
+              </h2>
+              {onOpenServerSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenServerSettings}
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-xs font-medium text-neutral-700 shrink-0 cursor-pointer"
+                >
+                  <Server className="w-3.5 h-3.5 text-brand" aria-hidden="true" />
+                  <span>Server</span>
+                </button>
+              )}
+            </div>
             <p className="text-sm text-neutral-600 leading-relaxed">
               {needsSetup
                 ? 'No ADMIN_PASSWORD was detected in .env. Set the initial administrator password to get started.'
                 : 'Sign in with your administrator or employee credentials.'}
             </p>
+            {activeServerUrl && (
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-mono text-neutral-600 bg-neutral-100 border border-neutral-200 rounded-md px-2 py-1 break-all">
+                <span className="w-1.5 h-1.5 rounded-full bg-brand shrink-0" aria-hidden="true" />
+                <span>{activeServerUrl}</span>
+              </div>
+            )}
           </div>
 
           {bootstrapLoading ? (

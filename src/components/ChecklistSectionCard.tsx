@@ -1,12 +1,16 @@
 import { X, AlertTriangle, CheckCheck } from 'lucide-react';
-import type { ChecklistEntry, ChecklistSectionDef, CheckStatus } from '../types';
+import type { ChecklistEntry, ChecklistSectionDef, CheckStatus, PhotoAttachment } from '../types';
 import { LiquidCheckmark } from './motion/LiquidCheckmark';
+import { PhotoAttachmentStrip } from './PhotoAttachmentStrip';
 
 interface ChecklistSectionCardProps {
   section: ChecklistSectionDef;
   entries: Record<string, ChecklistEntry>;
   onChangeEntry: (itemId: string, patch: Partial<ChecklistEntry>) => void;
   onMarkRemainingOk: (sectionId: string) => void;
+  attachmentsByItem?: Record<string, PhotoAttachment[]>;
+  onAddPhoto?: (itemId: string, dataUrl: string) => Promise<void>;
+  onRemovePhoto?: (attachment: PhotoAttachment) => Promise<void>;
   readOnly?: boolean;
 }
 
@@ -15,6 +19,9 @@ export function ChecklistSectionCard({
   entries,
   onChangeEntry,
   onMarkRemainingOk,
+  attachmentsByItem = {},
+  onAddPhoto,
+  onRemovePhoto,
   readOnly = false,
 }: ChecklistSectionCardProps) {
   const checkedCount = section.items.filter((i) => {
@@ -182,6 +189,18 @@ export function ChecklistSectionCard({
                   }`}
                 />
               </div>
+
+              {(isNotOk || (attachmentsByItem[item.id]?.length ?? 0) > 0) && onAddPhoto && onRemovePhoto && (
+                <div className="lg:col-span-4 lg:order-5 pt-1 print:hidden">
+                  <PhotoAttachmentStrip
+                    label="Attach evidence photo"
+                    attachments={attachmentsByItem[item.id] ?? []}
+                    disabled={readOnly}
+                    onAddPhoto={(dataUrl) => onAddPhoto(item.id, dataUrl)}
+                    onRemovePhoto={onRemovePhoto}
+                  />
+                </div>
+              )}
             </div>
           );
         })}

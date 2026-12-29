@@ -163,3 +163,43 @@ test('computeHoldProgress clamps elapsed ratio cleanly between 0 and 1', async (
   assert.equal(computeHoldProgress(100, 0), 1);
 });
 
+test('validateServerConfig and buildServerBaseUrl validate IP/hostname and port safely', async () => {
+  const { validateServerConfig, buildServerBaseUrl } = await import('./serverConfig');
+
+  assert.equal(validateServerConfig({ protocol: 'http', host: '', port: '' }), null);
+  assert.equal(buildServerBaseUrl({ protocol: 'http', host: '', port: '' }), '');
+
+  assert.ok(validateServerConfig({ protocol: 'http', host: '', port: '3000' }));
+  assert.equal(validateServerConfig({ protocol: 'http', host: '192.168.1.50', port: '3000' }), null);
+  assert.equal(buildServerBaseUrl({ protocol: 'http', host: '192.168.1.50', port: '3000' }), 'http://192.168.1.50:3000');
+  assert.equal(buildServerBaseUrl({ protocol: 'https', host: 'dc.example.com', port: '' }), 'https://dc.example.com');
+
+  assert.ok(validateServerConfig({ protocol: 'http', host: 'http://192.168.1.50', port: '3000' }));
+  assert.ok(validateServerConfig({ protocol: 'http', host: 'user:pass@192.168.1.50', port: '3000' }));
+  assert.ok(validateServerConfig({ protocol: 'http', host: '192.168.1.50/api', port: '3000' }));
+  assert.ok(validateServerConfig({ protocol: 'http', host: '192.168.1.50', port: '70000' }));
+  assert.ok(validateServerConfig({ protocol: 'http', host: '192.168.1.50', port: '0' }));
+});
+
+test('offlineQueue pure helpers build stable log keys and display attachments', async () => {
+  const { makeLogKey, queuedAttachmentToDisplay } = await import('./offlineQueue');
+
+  assert.equal(makeLogKey('2026-12-28', 'Morning'), '2026-12-28_morning');
+  assert.equal(makeLogKey('2026-12-28', 'Night'), '2026-12-28_night');
+
+  const display = queuedAttachmentToDisplay({
+    tempId: 'local_123_abc',
+    date: '2026-12-28',
+    shift: 'Morning',
+    logId: '2026-12-28_morning',
+    targetType: 'item',
+    targetId: '2.2',
+    dataUrl: 'data:image/jpeg;base64,test',
+    createdBy: 'operator1',
+    queuedAt: '2026-12-28T08:00:00.000Z',
+  });
+  assert.equal(display.id, 'local_123_abc');
+  assert.equal(display.targetType, 'item');
+  assert.equal(display.targetId, '2.2');
+  assert.equal(display.createdBy, 'operator1');
+});

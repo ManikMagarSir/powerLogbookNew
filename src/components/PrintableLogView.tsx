@@ -1,5 +1,6 @@
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Printer, Download } from 'lucide-react';
-import type { InspectionLog } from '../types';
+import type { InspectionLog, PhotoAttachment } from '../types';
 import {
   CHECKLIST_SECTIONS,
   DAILY_READINGS_FIELDS,
@@ -10,6 +11,8 @@ import {
   TROUBLESHOOTING_POWER,
 } from '../data/checklistTemplate';
 import { buildLogCsv } from '../utils/logHelpers';
+import { fetchAttachments } from '../utils/api';
+import { listQueuedAttachments, queuedAttachmentToDisplay } from '../utils/offlineQueue';
 
 interface PrintableLogViewProps {
   log: InspectionLog;
@@ -17,6 +20,45 @@ interface PrintableLogViewProps {
 }
 
 export function PrintableLogView({ log, onClose }: PrintableLogViewProps) {
+  const [attachments, setAttachments] = useState<PhotoAttachment[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const queued = listQueuedAttachments(log.date, log.shift).map(queuedAttachmentToDisplay);
+    fetchAttachments(log.date, log.shift)
+      .then((serverAtts) => {
+        if (active) setAttachments([...serverAtts, ...queued]);
+      })
+      .catch(() => {
+        if (active) setAttachments(queued);
+      });
+    return () => {
+      active = false;
+    };
+  }, [log.date, log.shift]);
+
+  const attachmentsByItem = useMemo(() => {
+    const map: Record<string, PhotoAttachment[]> = {};
+    for (const att of attachments) {
+      if (att.targetType === 'item') {
+        if (!map[att.targetId]) map[att.targetId] = [];
+        map[att.targetId].push(att);
+      }
+    }
+    return map;
+  }, [attachments]);
+
+  const attachmentsByEscalation = useMemo(() => {
+    const map: Record<string, PhotoAttachment[]> = {};
+    for (const att of attachments) {
+      if (att.targetType === 'escalation') {
+        if (!map[att.targetId]) map[att.targetId] = [];
+        map[att.targetId].push(att);
+      }
+    }
+    return map;
+  }, [attachments]);
+
   function handleDownloadCsv() {
     const csv = buildLogCsv(log);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -144,20 +186,42 @@ export function PrintableLogView({ log, onClose }: PrintableLogViewProps) {
               <tbody>
                 {section.items.map((item) => {
                   const entry = log.items[item.id];
+                  const itemPhotos = attachmentsByItem[item.id] ?? [];
                   return (
-                    <tr key={item.id}>
-                      <td className="border border-neutral-400 px-2 py-1">{item.label}</td>
-                      <td className="border border-neutral-400 px-2 py-1 font-mono tabular-nums">
-                        {entry?.reading || ''}
-                      </td>
-                      <td className="border border-neutral-400 px-2 py-1 text-center font-bold">
-                        {entry?.status === 'ok' ? '✓' : ''}
-                      </td>
-                      <td className="border border-neutral-400 px-2 py-1 text-center font-bold text-red-700">
-                        {entry?.status === 'not_ok' ? '✗' : ''}
-                      </td>
-                      <td className="border border-neutral-400 px-2 py-1">{entry?.remarks || ''}</td>
-                    </tr>
+                    <Fragment key={item.id}>
+                      <tr>
+                        <td className="border border-neutral-400 px-2 py-1">{item.label}</td>
+                        <td className="border border-neutral-400 px-2 py-1 font-mono tabular-nums">
+                          {entry?.reading || ''}
+                        </td>
+                        <td className="border border-neutral-400 px-2 py-1 text-center font-bold">
+                          {entry?.status === 'ok' ? '✓' : ''}
+                        </td>
+                        <td className="border border-neutral-400 px-2 py-1 text-center font-bold text-red-700">
+                          {entry?.status === 'not_ok' ? '✗' : ''}
+                        </td>
+                        <td className="border border-neutral-400 px-2 py-1">{entry?.remarks || ''}</td>
+                      </tr>
+                      {itemPhotos.length > 0 && (
+                        <tr>
+                          <td colSpan={5} className="border border-neutral-400 px-2 py-1.5 bg-neutral-50">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[10px] font-semibold text-neutral-600">
+                                Photo evidence ({itemPhotos.length}):
+                              </span>
+                              {itemPhotos.map((photo) => (
+                                <img
+                                  key={photo.id}
+                                  src={photo.dataUrl}
+                                  alt={`Evidence for ${item.id}`}
+                                  className="h-14 w-auto max-w-[120px] object-cover border border-neutral-300 rounded-sm"
+                                />
+                              ))}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>
@@ -262,15 +326,47 @@ export function PrintableLogView({ log, onClose }: PrintableLogViewProps) {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-4 pt-2 text-[11px]">
-            <div>
-              <span className="font-semibold">Inspected by:</span> {log.correctiveActions.inspectedBy || log.staffName}
+          <div className="grid grid-cols-3 gap-4 pt-3 text-[11px] items-end">
+            <div className="space-y-1">
+              <div className="text-[10px] text-neutral-500">Inspected by</div>
+              <div className="font-semibold border-b border-neutral-400 pb-1">
+                {log.correctiveActions.inspectedBy || log.staffName || '—'}
+              </div>
             </div>
-            <div>
-              <span className="font-semibold">Signature:</span> {log.correctiveActions.signature || '______________'}
+            <div className="space-y-1">
+              <div className="text-[10px] text-neutral-500">Staff signature</div>
+              <div className="border-b border-neutral-400 pb-1 min-h-[38px] flex items-end gap-2">
+                {log.correctiveActions.signatureData ? (
+                  <img
+                    src={log.correctiveActions.signatureData}
+                    alt="Staff drawn signature"
+                    className="h-9 max-w-[140px] object-contain"
+                  />
+                ) : null}
+                <span className="font-medium text-[11px]">
+                  {log.correctiveActions.signature || (!log.correctiveActions.signatureData ? '______________' : '')}
+                </span>
+              </div>
             </div>
-            <div>
-              <span className="font-semibold">Verified by:</span> {log.verifiedBy || log.correctiveActions.verifiedBy || '______________'}
+            <div className="space-y-1">
+              <div className="text-[10px] text-neutral-500">Verified by (Electrical Head)</div>
+              <div className="border-b border-neutral-400 pb-1 min-h-[38px] flex flex-col justify-end gap-0.5">
+                {log.verifierSignatureData ? (
+                  <img
+                    src={log.verifierSignatureData}
+                    alt="Electrical Head drawn signature"
+                    className="h-9 max-w-[140px] object-contain"
+                  />
+                ) : null}
+                <span className="font-semibold">
+                  {log.verifiedBy || log.correctiveActions.verifiedBy || '______________'}
+                </span>
+                {log.verifiedAt && (
+                  <span className="text-[9px] font-mono text-neutral-500">
+                    {new Date(log.verifiedAt).toLocaleString()}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </section>
@@ -327,6 +423,23 @@ export function PrintableLogView({ log, onClose }: PrintableLogViewProps) {
                     <td className="border border-neutral-400 px-2 py-1 font-medium">Staff signature / supervisor verification</td>
                     <td className="border border-neutral-400 px-2 py-1">{esc.staffSignatureSupervisor || '—'}</td>
                   </tr>
+                  {(attachmentsByEscalation[esc.id] ?? []).length > 0 && (
+                    <tr>
+                      <td className="border border-neutral-400 px-2 py-1 font-medium">Photo evidence</td>
+                      <td className="border border-neutral-400 px-2 py-1.5">
+                        <div className="flex flex-wrap gap-2">
+                          {(attachmentsByEscalation[esc.id] ?? []).map((photo) => (
+                            <img
+                              key={photo.id}
+                              src={photo.dataUrl}
+                              alt={`Escalation ${idx + 1} photo`}
+                              className="h-16 w-auto max-w-[140px] object-cover border border-neutral-300 rounded-sm"
+                            />
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             ))}

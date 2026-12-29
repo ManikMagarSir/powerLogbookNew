@@ -4,6 +4,7 @@ import {
   BookOpen,
   Users,
   LogOut,
+  Server,
 } from 'lucide-react';
 import type { AuthUser } from '../types';
 
@@ -14,6 +15,7 @@ interface AppSidebarProps {
   onSelectView: (view: AppView) => void;
   user: AuthUser;
   onLogout: () => void;
+  onOpenServerSettings?: () => void;
 }
 
 export function AppSidebar({
@@ -21,6 +23,7 @@ export function AppSidebar({
   onSelectView,
   user,
   onLogout,
+  onOpenServerSettings,
 }: AppSidebarProps) {
   const isAdmin = user.role === 'admin';
 
@@ -85,14 +88,26 @@ export function AppSidebar({
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="w-full flex items-center justify-center gap-2 h-9 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-sm font-medium text-neutral-800 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Sign Out</span>
-          </button>
+          <div className="space-y-1.5">
+            {onOpenServerSettings && (
+              <button
+                type="button"
+                onClick={onOpenServerSettings}
+                className="w-full flex items-center justify-center gap-2 h-9 px-3 rounded-lg border border-neutral-200 bg-neutral-50 hover:bg-neutral-100 text-xs font-medium text-neutral-700 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Server className="w-3.5 h-3.5 shrink-0 text-neutral-600" aria-hidden="true" />
+                <span>Server Settings</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onLogout}
+              className="w-full flex items-center justify-center gap-2 h-9 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-sm font-medium text-neutral-800 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </aside>
 

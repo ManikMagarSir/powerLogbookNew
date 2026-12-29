@@ -13,12 +13,32 @@ import {
   validateUsername,
 } from './src/utils/logHelpers';
 import {
+  canAttachMoreToLog,
+  deleteAttachmentById,
+  deleteEmployeeById,
+  findEmployeeById,
+  findEmployeeByUsername,
+  getAdminClaim,
+  getAttachmentById,
+  getDb,
+  getLogByKey,
+  getPreviousShiftBaseline,
   hashPassword,
-  loadDatabase,
+  insertAttachment,
+  insertEmployee,
+  listAttachmentsForLog,
+  listEmployees,
+  listLogs,
   sanitizeIncomingLog,
-  saveDatabase,
+  sanitizeSignatureDataUrl,
+  saveAdminClaim,
   toAuthUserFromEmployee,
   toEmployeeSummary,
+  updateEmployeeDisabled,
+  updateEmployeePassword,
+  upsertLog,
+  validateAndDecodeImageDataUrl,
+  verifyLogRecord,
   verifyPasswordScrypt,
   verifyStringConstantTime,
 } from './server/store';
@@ -147,13 +167,17 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return;
   }
-  // Ensure removed employees lose access immediately
+  // Ensure removed or disabled employees lose access immediately
   if (session.user.role === 'employee') {
-    const db = loadDatabase();
-    const stillExists = db.employees.some((emp) => emp.id === session.user.id);
-    if (!stillExists) {
+    const emp = findEmployeeById(session.user.id);
+    if (!emp) {
       sessions.delete(token);
       res.status(401).json({ error: 'Your account has been removed by the administrator.' });
+      return;
+    }
+    if (emp.disabled) {
+      sessions.delete(token);
+      res.status(403).json({ error: 'Your account has been disabled by the administrator.' });
       return;
     }
   }
@@ -191,17 +215,41 @@ function purgeSessionsForUserId(userId: string): void {
 }
 
 async function startServer() {
+  // Initialize SQLite database & run any one-time migration from legacy store.json
+  getDb();
+
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
-  // Minimal security headers without breaking AI Studio iframe embedding
+  const allowedOrigins = new Set<string>([
+    'http://localhost',
+    'https://localhost',
+    'capacitor://localhost',
+    ...(process.env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+  ]);
+
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
+      const origin = req.headers.origin;
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      }
     }
     next();
   });
@@ -209,11 +257,11 @@ async function startServer() {
   // ---- Auth Routes ----
   app.get('/api/auth/bootstrap-status', (_req, res) => {
     const envAdmin = getEnvAdminConfig();
-    const db = loadDatabase();
+    const adminClaim = getAdminClaim();
     const status: AuthBootstrapStatus = {
       adminConfiguredByEnv: envAdmin.configured,
-      adminClaimed: Boolean(db.adminClaim),
-      needsSetup: !envAdmin.configured && !db.adminClaim,
+      adminClaimed: Boolean(adminClaim),
+      needsSetup: !envAdmin.configured && !adminClaim,
       defaultAdminUsername: envAdmin.username,
     };
     res.json(status);
@@ -231,8 +279,7 @@ async function startServer() {
       res.status(403).json({ error: 'Administrator credentials are already configured via environment variables.' });
       return;
     }
-    const db = loadDatabase();
-    if (db.adminClaim) {
+    if (getAdminClaim()) {
       res.status(403).json({ error: 'Administrator account has already been initialized.' });
       return;
     }
@@ -253,20 +300,20 @@ async function startServer() {
     }
 
     const { hash, salt } = hashPassword(rawPassword);
-    db.adminClaim = {
+    const claimedAt = new Date().toISOString();
+    saveAdminClaim({
       username: rawUsername,
       passwordHash: hash,
       salt,
-      claimedAt: new Date().toISOString(),
-    };
-    saveDatabase(db);
+      claimedAt,
+    });
 
     const adminUser: AuthUser = {
       id: 'admin',
       username: rawUsername,
       fullName: 'Administrator',
       role: 'admin',
-      createdAt: db.adminClaim.claimedAt,
+      createdAt: claimedAt,
     };
     const token = issueSession(adminUser);
     res.status(201).json({ token, user: adminUser });
@@ -292,7 +339,7 @@ async function startServer() {
     }
 
     const envAdmin = getEnvAdminConfig();
-    const db = loadDatabase();
+    const adminClaim = getAdminClaim();
 
     // 1. Check .env admin credentials first (always overrides claimed fallback)
     if (envAdmin.configured) {
@@ -309,17 +356,17 @@ async function startServer() {
         res.json({ token, user: adminUser });
         return;
       }
-    } else if (db.adminClaim) {
+    } else if (adminClaim) {
       // 2. Fallback to one-time claimed admin hash when ADMIN_PASSWORD is not set in .env
-      const userMatches = verifyStringConstantTime(username.toLowerCase(), db.adminClaim.username.toLowerCase());
-      const passMatches = verifyPasswordScrypt(password, db.adminClaim.passwordHash, db.adminClaim.salt);
+      const userMatches = verifyStringConstantTime(username.toLowerCase(), adminClaim.username.toLowerCase());
+      const passMatches = verifyPasswordScrypt(password, adminClaim.passwordHash, adminClaim.salt);
       if (userMatches && passMatches) {
         const adminUser: AuthUser = {
           id: 'admin',
-          username: db.adminClaim.username,
+          username: adminClaim.username,
           fullName: 'Administrator',
           role: 'admin',
-          createdAt: db.adminClaim.claimedAt,
+          createdAt: adminClaim.claimedAt,
         };
         const token = issueSession(adminUser);
         res.json({ token, user: adminUser });
@@ -328,9 +375,13 @@ async function startServer() {
     }
 
     // 3. Check employees created by admin (uniform scrypt cost when username is unknown)
-    const employee = db.employees.find((emp) => emp.username.toLowerCase() === username.toLowerCase());
+    const employee = findEmployeeByUsername(username);
     if (employee) {
       if (verifyPasswordScrypt(password, employee.passwordHash, employee.salt)) {
+        if (employee.disabled) {
+          res.status(403).json({ error: 'Your account has been disabled by the administrator.' });
+          return;
+        }
         const user = toAuthUserFromEmployee(employee);
         const token = issueSession(user);
         res.json({ token, user });
@@ -356,12 +407,7 @@ async function startServer() {
 
   // ---- Admin-Only Employee Management ----
   app.get('/api/employees', requireAdmin, (_req, res) => {
-    const db = loadDatabase();
-    const list = db.employees
-      .slice()
-      .sort((a, b) => a.username.localeCompare(b.username))
-      .map(toEmployeeSummary);
-    res.json({ employees: list });
+    res.json({ employees: listEmployees().map(toEmployeeSummary) });
   });
 
   app.post('/api/employees', requireAdmin, (req: AuthedRequest, res) => {
@@ -386,72 +432,105 @@ async function startServer() {
     }
 
     const envAdmin = getEnvAdminConfig();
-    const db = loadDatabase();
-
+    const adminClaim = getAdminClaim();
     if (
       rawUsername.toLowerCase() === envAdmin.username.toLowerCase() ||
-      (db.adminClaim && rawUsername.toLowerCase() === db.adminClaim.username.toLowerCase())
+      (adminClaim && rawUsername.toLowerCase() === adminClaim.username.toLowerCase())
     ) {
       res.status(409).json({ error: 'That username is reserved for the administrator.' });
       return;
     }
 
-    if (db.employees.some((emp) => emp.username.toLowerCase() === rawUsername.toLowerCase())) {
+    if (findEmployeeByUsername(rawUsername)) {
       res.status(409).json({ error: 'An employee with that username already exists.' });
       return;
     }
 
     const { hash, salt } = hashPassword(rawPassword);
+    const nowIso = new Date().toISOString();
     const newEmp = {
       id: `emp_${crypto.randomBytes(8).toString('hex')}`,
       username: rawUsername,
       fullName: rawFullName,
       passwordHash: hash,
       salt,
-      createdAt: new Date().toISOString(),
+      disabled: false,
+      createdAt: nowIso,
       createdBy: req.authUser?.username ?? 'admin',
+      updatedAt: nowIso,
     };
 
-    db.employees.push(newEmp);
-    saveDatabase(db);
+    insertEmployee(newEmp);
     res.status(201).json({ employee: toEmployeeSummary(newEmp) });
+  });
+
+  app.patch('/api/employees/:id/password', requireAdmin, (req, res) => {
+    const id = String(req.params.id || '');
+    const body = isPlainObject(req.body) ? req.body : {};
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
+    const passwordError = validatePassword(rawPassword);
+    if (passwordError) {
+      res.status(400).json({ error: passwordError });
+      return;
+    }
+    const existing = findEmployeeById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Employee not found.' });
+      return;
+    }
+    const { hash, salt } = hashPassword(rawPassword);
+    updateEmployeePassword(id, hash, salt);
+    // Revoke existing sessions so the employee signs in with their new password
+    purgeSessionsForUserId(id);
+    res.json({ ok: true, employee: toEmployeeSummary(findEmployeeById(id)!) });
+  });
+
+  app.patch('/api/employees/:id/status', requireAdmin, (req, res) => {
+    const id = String(req.params.id || '');
+    const body = isPlainObject(req.body) ? req.body : {};
+    if (typeof body.disabled !== 'boolean') {
+      res.status(400).json({ error: 'Specify disabled as true or false.' });
+      return;
+    }
+    const updated = updateEmployeeDisabled(id, body.disabled);
+    if (!updated) {
+      res.status(404).json({ error: 'Employee not found.' });
+      return;
+    }
+    if (body.disabled) {
+      purgeSessionsForUserId(id);
+    }
+    res.json({ ok: true, employee: toEmployeeSummary(updated) });
   });
 
   app.delete('/api/employees/:id', requireAdmin, (req, res) => {
     const id = String(req.params.id || '');
-    const db = loadDatabase();
-    const index = db.employees.findIndex((emp) => emp.id === id);
-    if (index === -1) {
+    const removed = deleteEmployeeById(id);
+    if (!removed) {
       res.status(404).json({ error: 'Employee not found.' });
       return;
     }
-    const [removed] = db.employees.splice(index, 1);
-    saveDatabase(db);
-    purgeSessionsForUserId(removed.id);
-    res.json({ ok: true, removedId: removed.id });
+    purgeSessionsForUserId(id);
+    res.json({ ok: true, removedId: id });
   });
 
   // ---- Daily Inspection Logs (Employees Only) ----
   app.get('/api/logs', requireEmployee, (req, res) => {
     const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
     const shiftFilter = typeof req.query.shift === 'string' ? req.query.shift.trim() : '';
-    const db = loadDatabase();
-
-    let list = Object.values(db.logs);
-    if (dateFilter && isValidDateString(dateFilter)) {
-      list = list.filter((log) => log.date === dateFilter);
-    }
-    if (shiftFilter && isValidShift(shiftFilter)) {
-      list = list.filter((log) => log.shift === shiftFilter);
-    }
-
-    const shiftOrder: Record<string, number> = { Night: 3, Afternoon: 2, Morning: 1 };
-    list.sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      return (shiftOrder[b.shift] ?? 0) - (shiftOrder[a.shift] ?? 0);
-    });
-
+    const list = listLogs({ date: dateFilter, shift: shiftFilter });
     res.json({ logs: list.map(summarizeLog) });
+  });
+
+  app.get('/api/logs/previous', requireEmployee, (req, res) => {
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const shift = typeof req.query.shift === 'string' ? req.query.shift.trim() : '';
+    if (!isValidDateString(date) || !isValidShift(shift)) {
+      res.status(400).json({ error: 'Invalid date or shift query parameter.' });
+      return;
+    }
+    const baseline = getPreviousShiftBaseline(date, shift);
+    res.json({ baseline });
   });
 
   app.get('/api/logs/:date/:shift', requireEmployee, (req, res) => {
@@ -461,9 +540,7 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid date or shift parameter.' });
       return;
     }
-    const key = `${date}_${shift.toLowerCase()}`;
-    const db = loadDatabase();
-    const log = Object.prototype.hasOwnProperty.call(db.logs, key) ? db.logs[key] : null;
+    const log = getLogByKey(date, shift);
     res.json({ log });
   });
 
@@ -474,9 +551,7 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid date or shift parameter.' });
       return;
     }
-    const key = `${date}_${shift.toLowerCase()}`;
-    const db = loadDatabase();
-    const existing = Object.prototype.hasOwnProperty.call(db.logs, key) ? db.logs[key] : undefined;
+    const existing = getLogByKey(date, shift) ?? undefined;
 
     if (
       existing?.status === 'submitted' &&
@@ -496,9 +571,112 @@ async function startServer() {
       return;
     }
 
-    db.logs[key] = log;
-    saveDatabase(db);
+    upsertLog(log);
     res.json({ log, summary: summarizeLog(log) });
+  });
+
+  app.post('/api/logs/:date/:shift/verify', requireEmployee, (req, res) => {
+    const date = String(req.params.date || '');
+    const shift = String(req.params.shift || '');
+    if (!isValidDateString(date) || !isValidShift(shift)) {
+      res.status(400).json({ error: 'Invalid date or shift parameter.' });
+      return;
+    }
+    const existing = getLogByKey(date, shift);
+    if (!existing) {
+      res.status(404).json({ error: 'Save or submit this shift log before recording verification.' });
+      return;
+    }
+
+    const body = isPlainObject(req.body) ? req.body : {};
+    const verifiedBy = typeof body.verifiedBy === 'string' ? body.verifiedBy.trim().slice(0, 120) : '';
+    if (verifiedBy.length < 2) {
+      res.status(400).json({ error: 'Enter the verifier name (e.g., Electrical Head).' });
+      return;
+    }
+    const verifierSignatureData = sanitizeSignatureDataUrl(body.verifierSignatureData);
+    const updated = verifyLogRecord(existing, verifiedBy, verifierSignatureData);
+    res.json({ log: updated, summary: summarizeLog(updated) });
+  });
+
+  // ---- Photo Evidence Attachments (Employees Only) ----
+  app.get('/api/logs/:date/:shift/attachments', requireEmployee, (req, res) => {
+    const date = String(req.params.date || '');
+    const shift = String(req.params.shift || '');
+    if (!isValidDateString(date) || !isValidShift(shift)) {
+      res.status(400).json({ error: 'Invalid date or shift parameter.' });
+      return;
+    }
+    const logId = `${date}_${shift.toLowerCase()}`;
+    res.json({ attachments: listAttachmentsForLog(logId) });
+  });
+
+  app.post('/api/attachments', requireEmployee, (req: AuthedRequest, res) => {
+    const body = isPlainObject(req.body) ? req.body : {};
+    const date = typeof body.date === 'string' ? body.date.trim() : '';
+    const shift = typeof body.shift === 'string' ? body.shift.trim() : '';
+    const targetType = body.targetType === 'escalation' ? 'escalation' : body.targetType === 'item' ? 'item' : '';
+    const targetId = typeof body.targetId === 'string' ? body.targetId.trim().slice(0, 80) : '';
+
+    if (!isValidDateString(date) || !isValidShift(shift)) {
+      res.status(400).json({ error: 'Invalid date or shift.' });
+      return;
+    }
+    if (!targetType || !targetId) {
+      res.status(400).json({ error: 'Valid target item or escalation is required.' });
+      return;
+    }
+
+    const logId = `${date}_${shift.toLowerCase()}`;
+    const existingLog = getLogByKey(date, shift);
+    if (
+      existingLog?.status === 'submitted' &&
+      existingLog.staffUsername &&
+      existingLog.staffUsername !== req.authUser!.username
+    ) {
+      res.status(409).json({ error: 'Cannot add photos to another staff member’s submitted log.' });
+      return;
+    }
+
+    if (!canAttachMoreToLog(logId)) {
+      res.status(400).json({ error: 'Maximum number of photos reached for this shift log.' });
+      return;
+    }
+
+    const decoded = validateAndDecodeImageDataUrl(body.dataUrl);
+    if ('error' in decoded) {
+      res.status(400).json({ error: decoded.error });
+      return;
+    }
+
+    const attachment = insertAttachment({
+      id: `att_${crypto.randomBytes(8).toString('hex')}`,
+      logId,
+      targetType,
+      targetId,
+      mimeType: decoded.mimeType,
+      base64: decoded.base64,
+      createdBy: req.authUser!.username,
+    });
+    res.status(201).json({ attachment });
+  });
+
+  app.delete('/api/attachments/:id', requireEmployee, (req: AuthedRequest, res) => {
+    const id = String(req.params.id || '');
+    const existing = getAttachmentById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Attachment not found.' });
+      return;
+    }
+    const [date, shiftLower] = existing.logId.split('_');
+    const shiftCap = shiftLower ? shiftLower.charAt(0).toUpperCase() + shiftLower.slice(1) : '';
+    const log = date && shiftCap ? getLogByKey(date, shiftCap) : null;
+    if (log?.status === 'submitted' && log.staffUsername && log.staffUsername !== req.authUser!.username) {
+      res.status(409).json({ error: 'Cannot delete photos from another staff member’s submitted log.' });
+      return;
+    }
+    deleteAttachmentById(id);
+    res.json({ ok: true, removedId: id });
   });
 
   // Unknown API route 404
@@ -506,7 +684,7 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Safe API error handler (prevents leaking stack traces or internal paths)
+  // Safe API error handler
   app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
@@ -525,8 +703,7 @@ async function startServer() {
     res.status(500).json({ error: 'Internal server error.' });
   });
 
-  // Vite middleware in dev, static dist/ in production
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
   if (!isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },

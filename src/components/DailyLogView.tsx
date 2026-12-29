@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   AlertTriangle,
   Save,
@@ -9,6 +9,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
+  WifiOff,
+  RefreshCw,
+  Copy,
+  ShieldCheck,
 } from 'lucide-react';
 import type {
   AuthUser,
@@ -16,6 +20,7 @@ import type {
   EscalationRecord,
   InspectionLog,
   LogSummary,
+  PhotoAttachment,
   ShiftType,
 } from '../types';
 import {
@@ -32,8 +37,32 @@ import {
   createEmptyLog,
 } from '../utils/logHelpers';
 import { DAILY_LOG_STEPS } from '../utils/pagination';
-import { fetchLogDetail, fetchLogs, saveLog, ApiError } from '../utils/api';
+import {
+  fetchLogDetail,
+  fetchLogs,
+  saveLog,
+  fetchPreviousShiftBaseline,
+  verifyLog,
+  fetchAttachments,
+  uploadAttachment,
+  deleteAttachment,
+  ApiError,
+} from '../utils/api';
+import {
+  clearOfflineDraft,
+  countTotalPendingSync,
+  getOfflineDraft,
+  listPendingDrafts,
+  listQueuedAttachments,
+  makeLogKey,
+  queueOfflineAttachment,
+  queuedAttachmentToDisplay,
+  removeQueuedAttachment,
+  saveOfflineDraft,
+} from '../utils/offlineQueue';
 import { ChecklistSectionCard } from './ChecklistSectionCard';
+import { PhotoAttachmentStrip } from './PhotoAttachmentStrip';
+import { SignaturePad } from './SignaturePad';
 import { GlidingTabs } from './motion/GlidingTabs';
 import { HoldToDeleteButton } from './motion/HoldToDeleteButton';
 import { ProgressButton, type ProgressButtonStatus } from './motion/ProgressButton';
@@ -72,50 +101,277 @@ export function DailyLogView({
   const [submitBtnStatus, setSubmitBtnStatus] = useState<ProgressButtonStatus>('idle');
   const [dirty, setDirty] = useState(false);
   const [existsOnServer, setExistsOnServer] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'warning' | 'error'; message: string } | null>(null);
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [syncing, setSyncing] = useState(false);
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => countTotalPendingSync());
+  const [attachments, setAttachments] = useState<PhotoAttachment[]>([]);
+  const [copyingBaseline, setCopyingBaseline] = useState(false);
+  const [verifierName, setVerifierName] = useState('');
+  const [verifierSignature, setVerifierSignature] = useState('');
+  const [verifyBtnStatus, setVerifyBtnStatus] = useState<ProgressButtonStatus>('idle');
 
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
   const [filterMode, setFilterMode] = useState<'step' | 'pending' | 'not_ok'>('step');
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
 
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const activeShiftKeyRef = useRef<string>(makeLogKey(selectedDate, selectedShift));
+  activeShiftKeyRef.current = makeLogKey(selectedDate, selectedShift);
+
+  const refreshPendingCount = useCallback(() => {
+    setPendingSyncCount(countTotalPendingSync());
+  }, []);
+
   const loadCurrentShift = useCallback(async () => {
     setLoading(true);
     setFeedback(null);
+    const localDraft = getOfflineDraft(selectedDate, selectedShift);
+    const localQueuedAtts = listQueuedAttachments(selectedDate, selectedShift).map(
+      queuedAttachmentToDisplay
+    );
+    const emptyFallback = createEmptyLog({
+      date: selectedDate,
+      shift: selectedShift,
+      staffName: user.fullName,
+      staffUsername: user.username,
+    });
+
     try {
-      const [detail, summaries] = await Promise.all([
+      const [detail, summaries, serverAtts] = await Promise.all([
         fetchLogDetail(selectedDate, selectedShift),
         fetchLogs({ date: selectedDate }),
+        fetchAttachments(selectedDate, selectedShift).catch(() => [] as PhotoAttachment[]),
       ]);
+      setIsOnline(true);
       setShiftSummaries(summaries);
-      if (detail) {
+      setAttachments([...serverAtts, ...localQueuedAtts]);
+
+      const useLocal =
+        Boolean(localDraft?.pendingSync) &&
+        (!detail || localDraft!.savedAt > (detail.updatedAt || ''));
+
+      if (useLocal && localDraft) {
+        setLog(localDraft.log);
+        setExistsOnServer(Boolean(detail));
+        setVerifierName(localDraft.log.verifiedBy || localDraft.log.correctiveActions.verifiedBy || '');
+        setVerifierSignature(localDraft.log.verifierSignatureData || '');
+        setDirty(true);
+        setFeedback({
+          type: 'warning',
+          message: 'Loaded unsynced offline draft from this device. Tap Sync Now or Save to upload.',
+        });
+      } else if (detail) {
         setLog(detail);
         setExistsOnServer(true);
+        setVerifierName(detail.verifiedBy || detail.correctiveActions.verifiedBy || '');
+        setVerifierSignature(detail.verifierSignatureData || '');
+        setDirty(false);
       } else {
-        setLog(
-          createEmptyLog({
-            date: selectedDate,
-            shift: selectedShift,
-            staffName: user.fullName,
-            staffUsername: user.username,
-          })
-        );
+        setLog(emptyFallback);
+        setExistsOnServer(false);
+        setVerifierName('');
+        setVerifierSignature('');
+        setDirty(false);
+      }
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setFeedback({
+          type: 'error',
+          message: err.message,
+        });
+      } else {
+        setIsOnline(false);
+        setAttachments(localQueuedAtts);
+        if (localDraft) {
+          setLog(localDraft.log);
+          setVerifierName(localDraft.log.verifiedBy || localDraft.log.correctiveActions.verifiedBy || '');
+          setVerifierSignature(localDraft.log.verifierSignatureData || '');
+          setDirty(localDraft.pendingSync);
+          setFeedback({
+            type: 'warning',
+            message: 'Offline mode: showing saved draft from this device. Changes will sync when reconnected.',
+          });
+        } else {
+          setLog(emptyFallback);
+          setVerifierName('');
+          setVerifierSignature('');
+          setDirty(false);
+          setFeedback({
+            type: 'warning',
+            message: 'Offline mode: new entries will be stored safely on this device and synced later.',
+          });
+        }
         setExistsOnServer(false);
       }
-      setDirty(false);
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        message: err instanceof ApiError ? err.message : 'Could not load shift log.',
-      });
     } finally {
+      refreshPendingCount();
       setLoading(false);
     }
-  }, [selectedDate, selectedShift, user.fullName, user.username]);
+  }, [selectedDate, selectedShift, user.fullName, user.username, refreshPendingCount]);
 
   useEffect(() => {
     void loadCurrentShift();
   }, [loadCurrentShift]);
+
+  // Auto-save dirty changes locally so no work is lost if Wi-Fi drops
+  useEffect(() => {
+    if (!dirty || loading) return;
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      saveOfflineDraft(
+        {
+          ...log,
+          date: selectedDate,
+          shift: selectedShift,
+        },
+        true
+      );
+      refreshPendingCount();
+    }, 700);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, [log, dirty, loading, selectedDate, selectedShift, refreshPendingCount]);
+
+  const flushAttachmentsForShift = useCallback(
+    async (date: string, shift: ShiftType) => {
+      const queued = listQueuedAttachments(date, shift);
+      let uploadedCount = 0;
+      let failedCount = 0;
+      for (const att of queued) {
+        try {
+          await uploadAttachment({
+            date: att.date,
+            shift: att.shift,
+            targetType: att.targetType,
+            targetId: att.targetId,
+            dataUrl: att.dataUrl,
+          });
+          removeQueuedAttachment(att.tempId);
+          uploadedCount += 1;
+        } catch (err) {
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            removeQueuedAttachment(att.tempId);
+          }
+          failedCount += 1;
+        }
+      }
+      return { uploadedCount, failedCount };
+    },
+    []
+  );
+
+  const syncPendingQueue = useCallback(async () => {
+    if (syncing) return;
+    const pendingDrafts = listPendingDrafts();
+    const pendingAtts = listQueuedAttachments();
+    if (pendingDrafts.length === 0 && pendingAtts.length === 0) {
+      refreshPendingCount();
+      return;
+    }
+
+    setSyncing(true);
+    let syncedLogs = 0;
+    let syncedPhotos = 0;
+    let failed = 0;
+
+    try {
+      // 1. Sync pending logs first so attachment foreign keys exist on the server
+      for (const draft of pendingDrafts) {
+        try {
+          const res = await saveLog(draft.log);
+          clearOfflineDraft(draft.date, draft.shift);
+          syncedLogs += 1;
+          if (makeLogKey(draft.date, draft.shift) === activeShiftKeyRef.current) {
+            setLog(res.log);
+            setExistsOnServer(true);
+            setDirty(false);
+            setShiftSummaries((prev) => [
+              ...prev.filter((s) => s.id !== res.summary.id),
+              res.summary,
+            ]);
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+
+      // 2. Sync pending photos
+      const remainingAtts = listQueuedAttachments();
+      for (const att of remainingAtts) {
+        try {
+          await uploadAttachment({
+            date: att.date,
+            shift: att.shift,
+            targetType: att.targetType,
+            targetId: att.targetId,
+            dataUrl: att.dataUrl,
+          });
+          removeQueuedAttachment(att.tempId);
+          syncedPhotos += 1;
+        } catch (err) {
+          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+            removeQueuedAttachment(att.tempId);
+          }
+          failed += 1;
+        }
+      }
+
+      if (syncedLogs > 0 || syncedPhotos > 0) {
+        setIsOnline(true);
+        try {
+          const serverAtts = await fetchAttachments(selectedDate, selectedShift);
+          const stillQueued = listQueuedAttachments(selectedDate, selectedShift).map(
+            queuedAttachmentToDisplay
+          );
+          setAttachments([...serverAtts, ...stillQueued]);
+        } catch {
+          // ignore refresh error
+        }
+      }
+
+      refreshPendingCount();
+
+      if (failed === 0 && (syncedLogs > 0 || syncedPhotos > 0)) {
+        setFeedback({
+          type: 'success',
+          message: `Synced ${syncedLogs} ${syncedLogs === 1 ? 'log' : 'logs'} and ${syncedPhotos} ${syncedPhotos === 1 ? 'photo' : 'photos'} to the server.`,
+        });
+      } else if (failed > 0) {
+        setFeedback({
+          type: 'warning',
+          message: `Synced ${syncedLogs} log(s) and ${syncedPhotos} photo(s); ${failed} item(s) still waiting to sync.`,
+        });
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }, [syncing, refreshPendingCount, selectedDate, selectedShift]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      void syncPendingQueue();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [syncPendingQueue]);
 
   const stats = computeLogStats(log);
   const rotationDays = computeRotationDaysRemaining(log.rotation.nextDueDate);
@@ -217,26 +473,249 @@ export function DailyLogView({
     setDirty(true);
   }
 
+  const attachmentsByItem = useMemo(() => {
+    const map: Record<string, PhotoAttachment[]> = {};
+    for (const att of attachments) {
+      if (att.targetType === 'item') {
+        if (!map[att.targetId]) map[att.targetId] = [];
+        map[att.targetId].push(att);
+      }
+    }
+    return map;
+  }, [attachments]);
+
+  const attachmentsByEscalation = useMemo(() => {
+    const map: Record<string, PhotoAttachment[]> = {};
+    for (const att of attachments) {
+      if (att.targetType === 'escalation') {
+        if (!map[att.targetId]) map[att.targetId] = [];
+        map[att.targetId].push(att);
+      }
+    }
+    return map;
+  }, [attachments]);
+
+  async function handleAddPhoto(
+    targetType: 'item' | 'escalation',
+    targetId: string,
+    dataUrl: string
+  ) {
+    const logId = makeLogKey(selectedDate, selectedShift);
+    if (isOnline && existsOnServer) {
+      try {
+        const uploaded = await uploadAttachment({
+          date: selectedDate,
+          shift: selectedShift,
+          targetType,
+          targetId,
+          dataUrl,
+        });
+        setAttachments((prev) => [...prev, uploaded]);
+        return;
+      } catch (err) {
+        if (err instanceof ApiError) {
+          setFeedback({ type: 'error', message: err.message });
+          throw err;
+        }
+        setIsOnline(false);
+      }
+    }
+
+    const queued = queueOfflineAttachment({
+      date: selectedDate,
+      shift: selectedShift,
+      logId,
+      targetType,
+      targetId,
+      dataUrl,
+      createdBy: user.username,
+    });
+    setAttachments((prev) => [...prev, queuedAttachmentToDisplay(queued)]);
+    refreshPendingCount();
+    setFeedback({
+      type: 'warning',
+      message: existsOnServer
+        ? 'Photo saved offline on this device — will upload when reconnected.'
+        : 'Photo attached locally — tap Save Draft or Submit Log to upload it with this shift.',
+    });
+  }
+
+  async function handleRemovePhoto(attachment: PhotoAttachment) {
+    if (attachment.id.startsWith('local_')) {
+      removeQueuedAttachment(attachment.id);
+      setAttachments((prev) => prev.filter((a) => a.id !== attachment.id));
+      refreshPendingCount();
+      return;
+    }
+    try {
+      await deleteAttachment(attachment.id);
+      setAttachments((prev) => prev.filter((a) => a.id !== attachment.id));
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof ApiError ? err.message : 'Could not remove photo.',
+      });
+    }
+  }
+
+  async function handleCopyPreviousShift() {
+    setCopyingBaseline(true);
+    setFeedback(null);
+    try {
+      const baseline = await fetchPreviousShiftBaseline(selectedDate, selectedShift);
+      if (!baseline) {
+        setFeedback({
+          type: 'warning',
+          message: 'No earlier shift record was found to copy baseline readings from.',
+        });
+        return;
+      }
+
+      const nextReadings = { ...log.dailyReadings };
+      let filledCount = 0;
+      for (const field of DAILY_READINGS_FIELDS) {
+        const prevVal = baseline.dailyReadings[field.id];
+        if (!nextReadings[field.id]?.trim() && prevVal?.trim()) {
+          nextReadings[field.id] = prevVal;
+          filledCount += 1;
+        }
+      }
+
+      const nextRotation = {
+        selectedDg: (log.rotation.selectedDg || baseline.rotation.selectedDg || '') as
+          | ''
+          | 'DG-A'
+          | 'DG-B',
+        lastRotationDate: log.rotation.lastRotationDate || baseline.rotation.lastRotationDate || '',
+        nextDueDate: log.rotation.nextDueDate || baseline.rotation.nextDueDate || '',
+        reasonAuthorization:
+          log.rotation.reasonAuthorization || baseline.rotation.reasonAuthorization || '',
+      };
+
+      const nextServices = log.serviceRecords.map((row) => {
+        const src = baseline.serviceRecords.find((r) => r.unit === row.unit);
+        if (!src) return row;
+        return {
+          unit: row.unit,
+          lastServiceDateHours: row.lastServiceDateHours || src.lastServiceDateHours || '',
+          nextDueDateHours: row.nextDueDateHours || src.nextDueDateHours || '',
+          completionJobRef: row.completionJobRef || src.completionJobRef || '',
+        };
+      });
+
+      setLog((prev) => ({
+        ...prev,
+        dailyReadings: nextReadings,
+        rotation: nextRotation,
+        serviceRecords: nextServices,
+      }));
+
+      setDirty(true);
+      setFeedback({
+        type: 'success',
+        message:
+          filledCount > 0
+            ? `Copied ${filledCount} blank reading${filledCount === 1 ? '' : 's'} from ${baseline.sourceShift} shift (${baseline.sourceDate}). Review and update live values.`
+            : `Baseline matched from ${baseline.sourceShift} shift (${baseline.sourceDate}); existing fields were kept untouched.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message:
+          err instanceof ApiError
+            ? err.message
+            : 'Could not reach server to load previous shift baseline.',
+      });
+    } finally {
+      setCopyingBaseline(false);
+    }
+  }
+
+  async function handleRecordVerification() {
+    const cleanName = verifierName.trim();
+    if (!cleanName) {
+      setFeedback({
+        type: 'error',
+        message: 'Enter the Electrical Head / supervisor name before recording verification.',
+      });
+      return;
+    }
+
+    setVerifyBtnStatus('loading');
+    setFeedback(null);
+    try {
+      // Ensure log exists on server before verifying
+      if (!existsOnServer || dirty) {
+        const saved = await saveLog({
+          ...log,
+          date: selectedDate,
+          shift: selectedShift,
+          status: log.status,
+        });
+        setLog(saved.log);
+        setExistsOnServer(true);
+        setDirty(false);
+        clearOfflineDraft(selectedDate, selectedShift);
+      }
+
+      const res = await verifyLog(selectedDate, selectedShift, cleanName, verifierSignature);
+      setLog(res.log);
+      setShiftSummaries((prev) => [
+        ...prev.filter((s) => s.id !== res.summary.id),
+        res.summary,
+      ]);
+      refreshPendingCount();
+      setVerifyBtnStatus('success');
+      setTimeout(() => setVerifyBtnStatus('idle'), 1600);
+      setFeedback({
+        type: 'success',
+        message: `Verification recorded by ${res.log.verifiedBy}.`,
+      });
+    } catch (err) {
+      setVerifyBtnStatus('idle');
+      setFeedback({
+        type: 'error',
+        message: err instanceof ApiError ? err.message : 'Could not record verification while offline.',
+      });
+    }
+  }
+
   async function handleSave(targetStatus: 'draft' | 'submitted') {
     setSaving(true);
     if (targetStatus === 'submitted') setSubmitBtnStatus('loading');
     else setDraftBtnStatus('loading');
     setFeedback(null);
+    const payload: InspectionLog = {
+      ...log,
+      date: selectedDate,
+      shift: selectedShift,
+      status: targetStatus,
+    };
     try {
-      const payload: InspectionLog = {
-        ...log,
-        date: selectedDate,
-        shift: selectedShift,
-        status: targetStatus,
-      };
       const res = await saveLog(payload);
+      setIsOnline(true);
       setLog(res.log);
       setExistsOnServer(true);
       setDirty(false);
+      clearOfflineDraft(selectedDate, selectedShift);
       setShiftSummaries((prev) => {
         const others = prev.filter((s) => s.id !== res.summary.id);
         return [...others, res.summary];
       });
+
+      // Automatically upload any locally queued photos for this shift now that the log exists
+      const attResult = await flushAttachmentsForShift(selectedDate, selectedShift);
+      if (attResult.uploadedCount > 0) {
+        const serverAtts = await fetchAttachments(selectedDate, selectedShift).catch(
+          () => [] as PhotoAttachment[]
+        );
+        const stillQueued = listQueuedAttachments(selectedDate, selectedShift).map(
+          queuedAttachmentToDisplay
+        );
+        setAttachments([...serverAtts, ...stillQueued]);
+      }
+      refreshPendingCount();
+
       if (targetStatus === 'submitted') {
         setSubmitBtnStatus('success');
         setTimeout(() => setSubmitBtnStatus('idle'), 1600);
@@ -244,20 +723,44 @@ export function DailyLogView({
         setDraftBtnStatus('success');
         setTimeout(() => setDraftBtnStatus('idle'), 1400);
       }
+      const photoSuffix =
+        attResult.uploadedCount > 0
+          ? ` Uploaded ${attResult.uploadedCount} photo${attResult.uploadedCount === 1 ? '' : 's'}.`
+          : '';
       setFeedback({
         type: 'success',
         message:
-          targetStatus === 'submitted'
+          (targetStatus === 'submitted'
             ? `${selectedShift} shift log submitted for ${selectedDate}.`
-            : `Draft saved for ${selectedShift} shift (${selectedDate}).`,
+            : `Draft saved for ${selectedShift} shift (${selectedDate}).`) + photoSuffix,
       });
     } catch (err) {
-      setDraftBtnStatus('idle');
-      setSubmitBtnStatus('idle');
-      setFeedback({
-        type: 'error',
-        message: err instanceof ApiError ? err.message : 'Failed to save shift log.',
-      });
+      if (err instanceof ApiError) {
+        setDraftBtnStatus('idle');
+        setSubmitBtnStatus('idle');
+        setFeedback({
+          type: 'error',
+          message: err.message,
+        });
+      } else {
+        // Network failure: save offline queue copy on this device
+        setIsOnline(false);
+        saveOfflineDraft(payload, true);
+        setLog(payload);
+        setDirty(false);
+        refreshPendingCount();
+        if (targetStatus === 'submitted') {
+          setSubmitBtnStatus('success');
+          setTimeout(() => setSubmitBtnStatus('idle'), 1600);
+        } else {
+          setDraftBtnStatus('success');
+          setTimeout(() => setDraftBtnStatus('idle'), 1400);
+        }
+        setFeedback({
+          type: 'warning',
+          message: 'Saved offline on this device — will sync automatically when connected.',
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -346,13 +849,47 @@ export function DailyLogView({
         </div>
       </div>
 
+      {(!isOnline || pendingSyncCount > 0) && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+        >
+          <div className="inline-flex items-center gap-2 min-w-0">
+            <WifiOff className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+            <span className="font-medium">
+              {!isOnline
+                ? pendingSyncCount > 0
+                  ? `Offline · ${pendingSyncCount} pending ${pendingSyncCount === 1 ? 'item' : 'items'} saved on this device`
+                  : 'Offline · edits are auto-saved on this device'
+                : `${pendingSyncCount} local ${pendingSyncCount === 1 ? 'draft' : 'drafts'} waiting to sync`}
+            </span>
+          </div>
+          {pendingSyncCount > 0 && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void syncPendingQueue()}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer shrink-0"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {feedback && (
         <div
           role={feedback.type === 'error' ? 'alert' : 'status'}
           className={`rounded-lg border px-4 py-3 text-sm ${
             feedback.type === 'success'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-red-50 border-red-200 text-red-900'
+              : feedback.type === 'warning'
+                ? 'bg-amber-50 border-amber-200 text-amber-950'
+                : 'bg-red-50 border-red-200 text-red-900'
           }`}
         >
           {feedback.message}
@@ -633,6 +1170,9 @@ export function DailyLogView({
                 entries={log.items}
                 onChangeEntry={updateEntry}
                 onMarkRemainingOk={markSectionRemainingOk}
+                attachmentsByItem={attachmentsByItem}
+                onAddPhoto={(itemId, dataUrl) => handleAddPhoto('item', itemId, dataUrl)}
+                onRemovePhoto={handleRemovePhoto}
               />
             ))
           )}
@@ -646,6 +1186,9 @@ export function DailyLogView({
                 entries={log.items}
                 onChangeEntry={updateEntry}
                 onMarkRemainingOk={markSectionRemainingOk}
+                attachmentsByItem={attachmentsByItem}
+                onAddPhoto={(itemId, dataUrl) => handleAddPhoto('item', itemId, dataUrl)}
+                onRemovePhoto={handleRemovePhoto}
               />
 
               {/* Section 2B Rotation Tracking Table */}
@@ -828,13 +1371,24 @@ export function DailyLogView({
         </div>
       ) : currentStep.kind === 'readings' ? (
         <section className="bg-white border border-neutral-200 rounded-xl overflow-hidden">
-          <div className="px-4 sm:px-5 py-4 border-b border-neutral-200">
-            <h3 className="text-base font-semibold text-neutral-900">
-              8. Daily readings – Main Data Center
-            </h3>
-            <p className="text-xs text-neutral-500 mt-0.5 tabular-nums">
-              {stats.filledReadingsCount} / {stats.totalReadingsCount} parameters recorded
-            </p>
+          <div className="px-4 sm:px-5 py-4 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-neutral-900">
+                8. Daily readings – Main Data Center
+              </h3>
+              <p className="text-xs text-neutral-500 mt-0.5 tabular-nums">
+                {stats.filledReadingsCount} / {stats.totalReadingsCount} parameters recorded
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={copyingBaseline || !isOnline}
+              onClick={() => void handleCopyPreviousShift()}
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 disabled:opacity-50 text-xs font-semibold text-neutral-800 whitespace-nowrap cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5 text-brand" aria-hidden="true" />
+              <span>{copyingBaseline ? 'Copying...' : 'Copy Previous Shift'}</span>
+            </button>
           </div>
           <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
             {DAILY_READINGS_FIELDS.map((field) => (
@@ -990,6 +1544,87 @@ export function DailyLogView({
                   />
                 </div>
               </div>
+
+              <div className="pt-1">
+                <SignaturePad
+                  label="Drawn staff signature (mobile / mouse)"
+                  value={log.correctiveActions.signatureData || ''}
+                  onChange={(dataUrl) => {
+                    setLog((prev) => ({
+                      ...prev,
+                      correctiveActions: { ...prev.correctiveActions, signatureData: dataUrl },
+                    }));
+                    setDirty(true);
+                  }}
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* Supervisor / Electrical Head Verification */}
+          <section className="bg-white border border-neutral-200 rounded-xl overflow-hidden">
+            <div className="px-4 sm:px-5 py-4 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-brand shrink-0" aria-hidden="true" />
+                <div>
+                  <h3 className="text-base font-semibold text-neutral-900">
+                    Electrical Head verification
+                  </h3>
+                  <p className="text-xs text-neutral-500">
+                    Optional in-app sign-off after reviewing shift readings and escalations.
+                  </p>
+                </div>
+              </div>
+              {log.verifiedBy && log.verifiedAt && (
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full">
+                  <LiquidCheckmark className="w-3.5 h-3.5 text-emerald-700" strokeWidth={2.8} />
+                  <span>
+                    Verified · {new Date(log.verifiedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+                  </span>
+                </span>
+              )}
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="space-y-1 max-w-md">
+                <label htmlFor="verifier-name" className="block text-xs font-medium text-neutral-700">
+                  Verified by (Electrical Head / supervisor)
+                </label>
+                <input
+                  id="verifier-name"
+                  type="text"
+                  value={verifierName}
+                  onChange={(e) => setVerifierName(e.target.value)}
+                  placeholder="Enter verifier full name"
+                  className="w-full h-11 lg:h-9 px-3 rounded-lg border border-neutral-300 text-base lg:text-sm"
+                />
+              </div>
+
+              <SignaturePad
+                label="Electrical Head signature"
+                value={verifierSignature}
+                onChange={setVerifierSignature}
+              />
+
+              <div className="flex flex-wrap items-center gap-3">
+                <ProgressButton
+                  type="button"
+                  variant="secondary"
+                  status={verifyBtnStatus}
+                  disabled={!isOnline || saving || loading}
+                  onClick={() => void handleRecordVerification()}
+                  idleIcon={<ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                  idleLabel={log.verifiedBy ? 'Update Verification' : 'Record Verification'}
+                  loadingLabel="Recording..."
+                  successLabel="Verified"
+                  className="h-10 sm:h-9 px-4"
+                />
+                {!isOnline && (
+                  <span className="text-xs text-amber-800">
+                    Verification requires an active connection to the server.
+                  </span>
+                )}
+              </div>
             </div>
           </section>
 
@@ -1118,6 +1753,14 @@ export function DailyLogView({
                         onChange={(e) => updateEscalation(esc.id, { staffSignatureSupervisor: e.target.value })}
                         placeholder="Staff signature / supervisor verification"
                         className="w-full h-11 lg:h-9 px-3 rounded-lg border border-neutral-300 text-base lg:text-xs"
+                      />
+                    </div>
+                    <div className="pt-2 border-t border-neutral-100">
+                      <PhotoAttachmentStrip
+                        label="Attach escalation photo"
+                        attachments={attachmentsByEscalation[esc.id] ?? []}
+                        onAddPhoto={(dataUrl) => handleAddPhoto('escalation', esc.id, dataUrl)}
+                        onRemovePhoto={handleRemovePhoto}
                       />
                     </div>
                   </div>
